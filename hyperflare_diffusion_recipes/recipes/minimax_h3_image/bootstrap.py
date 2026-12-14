@@ -117,7 +117,7 @@ def prepare_from_modules(
     input_vocabulary = int(lm.config.vocab_size)
 
     encode_stage = MiniMaxH3ImageTextEncoder(text_encoder, output_layer=config.text_encoder_layer)
-    quantize_diffusion_linears(
+    workspace = quantize_diffusion_linears(
         params, encode_stage, transformer.transformer_blocks, transformer.token_refiner.refiner_blocks,
         device=torch.device("cuda", config.device), core_storage=core_storage,
     )
@@ -170,6 +170,8 @@ def prepare_from_modules(
         retain_graphs=config.retain_graphs,
         headroom_bytes=config.headroom_bytes,
         extra_resources=(transformer, vae),
+        workspace=workspace,
+        weight_formats=(params.quantization, params.text_format),
         rebuild_weights=lambda _enc, denoise_mods, _dec: declare_minimax_h3_image_weights(
             encode_stage,
             transformer,

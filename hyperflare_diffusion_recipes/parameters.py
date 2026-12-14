@@ -172,6 +172,18 @@ def resolve_ignition_prompt_encoder(name: str):
     return getattr(PromptEncoder, name, name)
 
 
+def omni_prefix_costs(costs, params, *, copies, layers, heads, head_dim, stride, default_rows, default_text):
+    """Replace the fixed text-only pool estimate and account for one active SDPA buffer per branch."""
+    from ignition.components.capacity import request_capacity
+
+    patches = max(r.width * r.height for r in params.resolutions.parsed()) // stride**2
+    slots = 1 + request_capacity(params.max_concurrency)
+    planes = copies * layers * 2 * heads * head_dim * 2
+    pool_delta = slots * params.max_text_tokens - default_rows * default_text
+    scratch_tokens = params.max_text_tokens + patches
+    return replace(costs, graph_bytes=costs.graph_bytes + (pool_delta + scratch_tokens) * planes)
+
+
 def text_projection_elements(*, layers: int, hidden: int, query: int, kv: int, intermediate: int) -> int:
     """Count the retained Q/K/V/O and gate/up/down matrices, excluding bias and normalization."""
     return layers * hidden * (2 * (query + kv) + 3 * intermediate)
