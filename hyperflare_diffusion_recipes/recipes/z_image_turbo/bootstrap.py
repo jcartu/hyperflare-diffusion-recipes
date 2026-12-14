@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 from transformers import Qwen3Model
 
+from hyperflare_diffusion_recipes.components.mxfp8 import quantize_diffusion_linears
 from hyperflare_diffusion_recipes.components.preparation import (
     DiffusionResolutionSpec,
     prepare_diffusion_frontend_and_assets,
@@ -98,6 +99,10 @@ def prepare_from_modules(
     input_vocabulary = int(text_encoder.config.vocab_size)
 
     encode_stage = ZImageTurboTextEncoder(text_encoder)
+    quantize_diffusion_linears(
+        params, encode_stage, transformer.layers, transformer.noise_refiner, transformer.context_refiner,
+        device=torch.device("cuda", config.device), core_storage=core_storage,
+    )
     text_embed_dim = encode_stage.hidden_size
 
     def build_denoiser(patch_tokens: int, group_resolutions: tuple[tuple[int, int], ...]) -> ZImageTurboDenoiser:

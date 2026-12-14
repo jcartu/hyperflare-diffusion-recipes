@@ -18,6 +18,7 @@ from ignition.preparation.rebuild_manifest import WeightDeclaration, declare_wei
 import torch
 import torch.nn as nn
 
+from hyperflare_diffusion_recipes.components.mxfp8 import quantize_diffusion_linears
 from hyperflare_diffusion_recipes.components.preparation import (
     DiffusionResolutionSpec,
     prepare_diffusion_frontend_and_assets,
@@ -116,6 +117,10 @@ def prepare_from_modules(
     input_vocabulary = int(lm.config.vocab_size)
 
     encode_stage = MiniMaxH3ImageTextEncoder(text_encoder, output_layer=config.text_encoder_layer)
+    quantize_diffusion_linears(
+        params, encode_stage, transformer.transformer_blocks, transformer.token_refiner.refiner_blocks,
+        device=torch.device("cuda", config.device), core_storage=core_storage,
+    )
     text_embed_dim = encode_stage.hidden_size
 
     def build_denoiser(patch_tokens: int, group_resolutions: tuple[tuple[int, int], ...]) -> MiniMaxH3ImageDenoiser:

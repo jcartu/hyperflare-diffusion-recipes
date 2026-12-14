@@ -14,13 +14,15 @@ from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe
 from ignition.errors import UsageError
-from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
+from ignition.parameters import ParameterContext, ParameterScope, param
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_diffusion_recipes.parameters import (
     PROMPT_ENCODER_JINJA,
+    DiffusionQuantizationParameters,
     DiffusionResolutionsParameters,
     estimate_diffusion_state_row_bytes,
+    text_projection_elements,
 )
 
 DEFAULT_RESOLUTIONS = "1024x1024,1280x768,768x1280,1344x768,768x1344"
@@ -91,8 +93,13 @@ _DEFAULT_STATE_ROW_BYTES = estimate_diffusion_state_row_bytes(
 
 
 @dataclass(frozen=True)
-class QwenImage21Parameters(RecipeParameters):
+class QwenImage21Parameters(DiffusionQuantizationParameters):
     """Preparation parameters for single-GPU Qwen-Image-2.1 text-to-image serving."""
+
+    text_elements = text_projection_elements(
+        layers=36, hidden=TEXT_EMBED_DIM, query=4096, kv=1024, intermediate=12288,
+    )
+    dit_elements = NUM_TRANSFORMER_LAYERS * (NUM_ATTENTION_HEADS * ATTENTION_HEAD_DIM) ** 2 * (4 + 3 * 3)
 
     resolutions: DiffusionResolutionsParameters = DiffusionResolutionsParameters(
         catalog=DEFAULT_RESOLUTIONS,

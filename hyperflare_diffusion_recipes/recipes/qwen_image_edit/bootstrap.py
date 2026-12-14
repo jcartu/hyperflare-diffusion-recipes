@@ -64,6 +64,7 @@ import torch
 import torch.nn as nn
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 
+from hyperflare_diffusion_recipes.components.mxfp8 import MXFP8Linear, quantize_diffusion_linears
 from hyperflare_diffusion_recipes.components.philox import PhiloxGaussianNoise
 from hyperflare_diffusion_recipes.components.preparation import (
     COMPLETION_RECORD_FIELDS,
@@ -219,6 +220,8 @@ def _move_module_persistent(
 ) -> None:
     """Materialize every parameter and buffer of `module` onto `device` (persistent when exporting)."""
     for sub in module.modules():
+        if isinstance(sub, MXFP8Linear):
+            continue  # The packed planes and bias are already resident.
         for name, param in list(sub._parameters.items()):
             if param is None:
                 continue
@@ -820,6 +823,9 @@ def prepare_from_modules(
     max_ref_tokens = max(max((h // PATCH_STRIDE) * (w // PATCH_STRIDE) for w, h in vae_canvases), max(r.patch_tokens for r in resolutions))
     max_vit_tokens = int(vit_patch_capacity) // VISION_PATCHES_PER_FEATURE
 
+    quantize_diffusion_linears(
+        params, language_model, transformer.transformer_blocks, device=torch_device, core_storage=core_storage,
+    )
     # Materialize weights onto target CUDA device (persistent storage during export).
     _move_module_persistent(visual, device=torch_device, core_storage=core_storage)
     _move_module_persistent(language_model, device=torch_device, core_storage=core_storage)

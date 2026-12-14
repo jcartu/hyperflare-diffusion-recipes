@@ -41,6 +41,31 @@ def _record_tensor(tensor: torch.Tensor | None, *, core_storage: Any = None) -> 
             numeric_storage.record(tensor)
 
 
+def mxfp8_rows_reference(source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Torch reference for E4M3 rows with compact, per-32 UE8M0 scales."""
+    if not source.numel() or source.shape[-1] % 32:
+        raise ValueError("MXFP8 requires nonempty rows of 32-value blocks")
+    blocks = source.float().reshape(-1, source.shape[-1] // 32, 32)
+    peak = blocks.abs().amax(-1)
+    exponent = torch.where(peak > 0, (peak / 448).log2().ceil(), 0).clamp(-127, 127)
+    scales = (exponent + 127).byte().view(torch.float8_e8m0fnu)
+    values = (blocks / scales.float().unsqueeze(-1)).clamp(-448, 448).to(torch.float8_e4m3fn)
+    return values.flatten(1), scales
+
+
+def _reference_weight(source: torch.Tensor, columns: int):
+    """Build the b12x weight layout for offline checks without invoking a CUDA operator."""
+    from b12x.gemm._shared.wo_mxfp8 import MXFP8Rows
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    rows, padded = source.shape
+    values, scales = mxfp8_rows_reference(source)
+    storage = F.pad(scales.view(torch.uint8), (0, 0, 0, -rows % 128), value=127)
+    physical = storage.view(1, -1, 4, 32, padded // 128, 4).permute(0, 1, 4, 3, 2, 5).contiguous()
+    mma = physical.permute(3, 4, 1, 5, 2, 0).view(torch.float8_e8m0fnu)
+    return MXFP8LinearWeight(MXFP8Rows(values, None, mma), columns, padded, rows)
+
+
 def quantize_bf16_linear_as_mxfp8(
     weight: torch.Tensor,
     *,
@@ -184,9 +209,11 @@ class MXFP8Linear(nn.Module):
         core_storage: Any = None,
     ) -> MXFP8Linear:
         """Quantize a CPU or CUDA BF16 weight matrix straight into packed MXFP8 storage."""
-        weight_cuda = weight.detach().to(device=workspace_pool.device, dtype=torch.bfloat16).contiguous()
-        packed = quantize_bf16_linear_as_mxfp8(weight_cuda, core_storage=core_storage)
-        del weight_cuda
+        source = weight.detach().to(device=workspace_pool.device, dtype=torch.bfloat16).contiguous()
+        if source.device.type == "cpu":
+            packed = _reference_weight(F.pad(source, (0, -source.shape[1] % 128)), source.shape[1])
+        else:
+            packed = quantize_bf16_linear_as_mxfp8(source, core_storage=core_storage)
         return cls(packed, bias=bias, workspace_pool=workspace_pool, core_storage=core_storage)
 
     @classmethod
@@ -251,8 +278,7 @@ class MXFP8Linear(nn.Module):
         x_2d = x.reshape(rows, self.in_features)
         if x_2d.dtype != torch.bfloat16:
             x_2d = x_2d.to(torch.bfloat16)
-        if self.padded_in_features != self.in_features:
-            x_2d = F.pad(x_2d, (0, self.padded_in_features - self.in_features))
+        # b12x takes the logical width and pads to the packed K during activation quantization.
         x_2d = x_2d.contiguous()
 
         out_2d = torch.empty((rows, self.out_features), dtype=torch.bfloat16, device=x_2d.device)
@@ -277,23 +303,43 @@ def quantize_module_linears_to_mxfp8(
     Returns the number of quantized linear layers. By default replaces every
     `nn.Linear` whose input width is divisible by 32.
     """
-    replacements: list[tuple[nn.Module, str, str, nn.Linear]] = []
-    for full_name, child in module.named_modules():
-        if not isinstance(child, nn.Linear):
-            continue
-        if child.in_features % 32 != 0:
-            continue
-        if predicate is not None and not predicate(full_name, child):
-            continue
-        parent_name, _, attr = full_name.rpartition(".")
-        parent = module.get_submodule(parent_name) if parent_name else module
-        replacements.append((parent, attr, full_name, child))
+    # Keep only names so each discarded BF16 matrix can be released before the next conversion.
+    names = [
+        name for name, child in module.named_modules()
+        if name and isinstance(child, nn.Linear) and child.in_features % 32 == 0
+        and (predicate is None or predicate(name, child))
+    ]
+    for name in names:
+        module.set_submodule(name, MXFP8Linear.from_linear(
+            module.get_submodule(name), workspace_pool=workspace_pool, core_storage=core_storage,
+        ))
+    return len(names)
 
-    for parent, attr, _, linear in replacements:
-        quantized = MXFP8Linear.from_linear(
-            linear,
-            workspace_pool=workspace_pool,
-            core_storage=core_storage,
+
+_LANGUAGE_PROJECTIONS = frozenset({
+    "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+    "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+})
+
+
+def quantize_diffusion_linears(
+    params, encoder: nn.Module, *block_groups: nn.Module, device: torch.device, core_storage=None,
+) -> None:
+    """Convert only retained decoder blocks and DiT projections before device placement."""
+    if params.text_format != "mxfp8" and params.quantization != "mxfp8":
+        return
+    pool = MXFP8WorkspacePool(device, core_storage=core_storage)
+    if params.text_format == "mxfp8":
+        quantize_module_linears_to_mxfp8(
+            encoder.layers, workspace_pool=pool, core_storage=core_storage,
+            predicate=lambda name, layer: name.partition(".")[2] in _LANGUAGE_PROJECTIONS
+            and layer.out_features % 32 == 0,
         )
-        setattr(parent, attr, quantized)
-    return len(replacements)
+    if params.quantization == "mxfp8":
+        for group in block_groups:
+            quantize_module_linears_to_mxfp8(
+                group, workspace_pool=pool, core_storage=core_storage,
+                predicate=lambda name, layer: name.split(".")[1] in {
+                    "attn", "attention", "img_mlp", "txt_mlp", "ff", "feed_forward",
+                } and layer.out_features % 32 == 0,
+            )

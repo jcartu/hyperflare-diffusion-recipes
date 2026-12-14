@@ -19,6 +19,7 @@ from ignition.preparation.rebuild_manifest import WeightDeclaration, declare_wei
 import torch
 import torch.nn as nn
 
+from hyperflare_diffusion_recipes.components.mxfp8 import quantize_diffusion_linears
 from hyperflare_diffusion_recipes.components.preparation import (
     DiffusionResolutionSpec,
     prepare_diffusion_frontend_and_assets,
@@ -135,6 +136,10 @@ def prepare_from_modules(
         transformer,
         drop_idx=resolved_drop_idx,
         max_prefix_tokens=max_text_tokens,
+    )
+    quantize_diffusion_linears(
+        params, encode_stage, transformer.transformer_blocks,
+        device=torch.device("cuda", config.device), core_storage=core_storage,
     )
     text_embed_dim = encode_stage.hidden_size
 
